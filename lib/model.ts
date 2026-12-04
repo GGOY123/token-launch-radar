@@ -95,7 +95,19 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, named in the dashboard and in board.json. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
+
+/** Launch-odds constants: stated on the Method view, fitted to nothing hidden. */
+export const ODDS = {
+  scale_floor_usd: 25_000_000,
+  shrink_k: 8,
+  scale_weight: 0.9,
+  growth_weight: 0.5,
+  age_weight: 0.3,
+  chain_weight: 0.05,
+  floor: 0.02,
+  cap: 0.85,
+};
 
 /** Why a protocol is not on the board. The audit counts every protocol exactly once. */
 export type ExclusionReason = 'live-token' | 'exchange' | 'wrapped-category' | 'wrapped-name' | 'versioned-pool';
@@ -121,6 +133,8 @@ export interface BoardRow {
   implied_value_usd: number;
   implied_low_usd: number;
   implied_high_usd: number;
+  launch_odds: number;
+  expected_value_usd: number;
   model: {
     peer_multiple: number;
     multiple_basis: string;
@@ -183,6 +197,24 @@ export interface ExcludedRow {
   reason: ExclusionReason;
 }
 
+/** One coverage lane: a named slice of the whole snapshot, counts summing to the total. */
+export interface LaneStat {
+  name: string;
+  n: number;
+  tvl_usd: number;
+  note: string;
+}
+
+/** Held-out validation of the value model on scale peers the fit never saw. */
+export interface HeldOutStat {
+  train_n: number;
+  test_n: number;
+  spearman: number;
+  median_log10_error: number;
+  loo_spearman: number;
+  loo_median_log10_error: number;
+}
+
 /** Everything the dashboard renders, computed once from the snapshot. */
 export interface RadarData {
   as_of: string;
@@ -206,6 +238,9 @@ export interface RadarData {
   peers: PeerRow[];
   excluded_counts: Record<ExclusionReason, number>;
   excluded_examples: ExcludedRow[];
+  lanes: LaneStat[];
+  held_out: HeldOutStat;
+  odds_global_base: number;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -657,14 +692,103 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, watchlist: bo
   ];
 }
 
-/** The farm priority score (0-100): value first, then momentum, maturity, breadth and ease. */
-export function farmPriority(rank: number, boardSize: number, p: SnapshotProtocol, maturity: number, difficulty: number): number {
+/** Category launch base rates from the scale set: launched share, shrunk to the global share. */
+export function oddsBaseRates(snapshot: Snapshot): { global: number; byCategory: Map<string, number> } {
+  const scale = snapshot.protocols.filter((p) => p.tvl_usd >= ODDS.scale_floor_usd && p.category !== 'CEX');
+  const live = scale.filter((p) => !isPreToken(p));
+  const global = scale.length === 0 ? 0.3 : live.length / scale.length;
+  const byCategory = new Map<string, number>();
+  const cats = new Map<string, { live: number; total: number }>();
+  for (const p of scale) {
+    const key = p.category ?? 'Other';
+    const c = cats.get(key) ?? { live: 0, total: 0 };
+    c.total += 1;
+    if (!isPreToken(p)) c.live += 1;
+    cats.set(key, c);
+  }
+  for (const [key, c] of cats) byCategory.set(key, (c.live + ODDS.shrink_k * global) / (c.total + ODDS.shrink_k));
+  return { global, byCategory };
+}
+
+/** Launch odds for one pre-token protocol: category base rate adjusted by scale, growth, age and breadth. */
+export function launchOdds(p: SnapshotProtocol, age: number | null, base: number): number {
+  const b = Math.min(0.95, Math.max(0.01, base));
+  let logit = Math.log(b / (1 - b));
+  logit += ODDS.scale_weight * Math.tanh(Math.log10(Math.max(1, p.tvl_usd) / 50_000_000));
+  logit += p.change_7d === null ? 0 : ODDS.growth_weight * Math.tanh(Math.min(120, Math.max(-80, p.change_7d)) / 45);
+  logit += ODDS.age_weight * Math.tanh((Math.min(age ?? 270, 1460) - 365) / 400);
+  logit += ODDS.chain_weight * Math.min(Math.max(p.chains.length - 1, 0), 8);
+  const odds = 1 / (1 + Math.exp(-logit));
+  return Math.round(Math.min(ODDS.cap, Math.max(ODDS.floor, odds)) * 1000) / 1000;
+}
+
+/** Spearman rank correlation of two equal-length series. */
+export function spearman(xs: number[], ys: number[]): number {
+  const ranks = (v: number[]): number[] => {
+    const order = v.map((x, i) => [x, i] as const).sort((a, b) => a[0] - b[0]);
+    const r = new Array<number>(v.length);
+    order.forEach(([, i], pos) => { r[i] = pos; });
+    return r;
+  };
+  const rx = ranks(xs);
+  const ry = ranks(ys);
+  const n = xs.length;
+  if (n < 3) return 0;
+  const mx = rx.reduce((a, b) => a + b, 0) / n;
+  const my = ry.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num += (rx[i]! - mx) * (ry[i]! - my);
+    dx += (rx[i]! - mx) ** 2;
+    dy += (ry[i]! - my) ** 2;
+  }
+  return dx === 0 || dy === 0 ? 0 : Math.round((num / Math.sqrt(dx * dy)) * 1000) / 1000;
+}
+
+/** Held-out test: fit sector multiples on half the scale peers, score the half the fit never saw. */
+export function heldOutValidation(snapshot: Snapshot, evidence: PeerEvidence, model: ModelConstants = MODEL): HeldOutStat {
+  const peers = evidence.peers;
+  const parity = (slug: string): number => [...slug].reduce((a, ch) => a + ch.charCodeAt(0), 0) % 2;
+  const train = peers.filter((p) => parity(p.slug) === 0);
+  const test = peers.filter((p) => parity(p.slug) === 1);
+  const gTrain = median(train.map((p) => Math.min(2, Math.max(0.01, p.multiple))));
+  const sectorFit = new Map<string, number>();
+  for (const sector of new Set(train.map((p) => p.sector))) {
+    const inSector = train.filter((p) => p.sector === sector).map((p) => Math.min(2, Math.max(0.01, p.multiple)));
+    const m = (inSector.length * median(inSector) + 6 * gTrain) / (inSector.length + 6);
+    sectorFit.set(sector, Math.min(1.1, Math.max(0.03, round4(m))));
+  }
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const predict = (peer: PeerRow, multiple: number): number => {
+    const p = bySlug.get(peer.slug)!;
+    const f = recordMultipliers(p, snapshot.as_of, model);
+    return impliedValue(p.tvl_usd, multiple, f.growth, f.maturity, f.chain, f.size);
+  };
+  const testPred = test.map((p) => predict(p, sectorFit.get(p.sector) ?? gTrain));
+  const testActual = test.map((p) => p.mcap_usd);
+  const errors = testPred.map((v, i) => Math.abs(Math.log10(Math.max(1, v)) - Math.log10(Math.max(1, testActual[i]!))));
+  const looPred = peers.map((p) => predict(p, evidence.sectors.find((s) => s.name === p.sector)?.multiple ?? evidence.global_multiple));
+  const looErrors = looPred.map((v, i) => Math.abs(Math.log10(Math.max(1, v)) - Math.log10(Math.max(1, peers[i]!.mcap_usd))));
+  return {
+    train_n: train.length,
+    test_n: test.length,
+    spearman: spearman(testPred.map((v) => Math.log10(Math.max(1, v))), testActual.map((v) => Math.log10(Math.max(1, v)))),
+    median_log10_error: Math.round(median(errors) * 1000) / 1000,
+    loo_spearman: spearman(looPred.map((v) => Math.log10(Math.max(1, v))), peers.map((p) => Math.log10(Math.max(1, p.mcap_usd)))),
+    loo_median_log10_error: Math.round(median(looErrors) * 1000) / 1000,
+  };
+}
+
+/** The farm priority score (0-100): value and expected value first, then momentum, maturity, breadth and ease. */
+export function farmPriority(rank: number, boardSize: number, evPct: number, p: SnapshotProtocol, maturity: number, difficulty: number): number {
   const valuePct = boardSize <= 1 ? 1 : (boardSize - rank) / (boardSize - 1);
   const momentum = p.change_7d === null ? 0.5 : (Math.tanh(Math.min(120, Math.max(-80, p.change_7d)) / 45) + 1) / 2;
   const maturityNorm = Math.min(1, Math.max(0, (maturity - 0.72) / 0.28));
   const chainNorm = Math.min(p.chains.length, 8) / 8;
   const ease = 1 - (difficulty - 1) / 4;
-  return Math.round(100 * (0.38 * valuePct + 0.22 * momentum + 0.18 * maturityNorm + 0.12 * chainNorm + 0.1 * ease));
+  return Math.round(100 * (0.3 * valuePct + 0.22 * evPct + 0.18 * momentum + 0.14 * maturityNorm + 0.08 * chainNorm + 0.08 * ease));
 }
 
 /** The farm tier of a priority score: S farms first, C waits. */
@@ -689,10 +813,17 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
       return { p, cat, factors, implied, low: Math.min(low, implied), high: Math.max(high, implied) };
     });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => {
+  const bases = oddsBaseRates(snapshot);
+  const withOdds = scored.map((s) => {
+    const odds = launchOdds(s.p, s.factors.age, bases.byCategory.get(s.p.category ?? 'Other') ?? bases.global);
+    return { ...s, odds, ev: Math.round(s.implied * odds) };
+  });
+  const evOrder = [...withOdds].sort((a, b) => b.ev - a.ev || (a.p.slug < b.p.slug ? -1 : 1));
+  const evPctBySlug = new Map(evOrder.map((s, i) => [s.p.slug, withOdds.length <= 1 ? 1 : (withOdds.length - 1 - i) / (withOdds.length - 1)]));
+  return withOdds.map((s, i) => {
     const rank = i + 1;
     const difficulty = difficultyFor(s.p, s.factors.age);
-    const priority = farmPriority(rank, scored.length, s.p, s.factors.maturity, difficulty);
+    const priority = farmPriority(rank, withOdds.length, evPctBySlug.get(s.p.slug) ?? 0, s.p, s.factors.maturity, difficulty);
     const onWatchlist = watchlist.has(s.p.slug);
     return {
       rank,
@@ -714,6 +845,8 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
       implied_value_usd: s.implied,
       implied_low_usd: s.low,
       implied_high_usd: s.high,
+      launch_odds: s.odds,
+      expected_value_usd: s.ev,
       model: {
         peer_multiple: s.cat.multiple,
         multiple_basis: s.cat.basis,
@@ -784,6 +917,14 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     peers: evidence.peers,
     excluded_counts: audit.counts,
     excluded_examples: audit.examples,
+    lanes: [
+      { name: 'Watchlist', n: board.filter((r) => r.watchlist).length, tvl_usd: board.filter((r) => r.watchlist).reduce((a, r) => a + r.tvl_usd, 0), note: 'House watchlist protocols, ranked on the board.' },
+      { name: 'Early board', n: board.filter((r) => !r.watchlist).length, tvl_usd: board.filter((r) => !r.watchlist).reduce((a, r) => a + r.tvl_usd, 0), note: 'Pre-token protocols below the watchlist floor, ranked with the board.' },
+      { name: 'Live-token comps', n: audit.counts['live-token'], tvl_usd: snapshot.protocols.filter((p) => exclusionReason(p) === 'live-token').reduce((a, p) => a + p.tvl_usd, 0), note: 'Already launched; the priced peers the value model is fitted on.' },
+      { name: 'Set aside', n: audit.counts.exchange + audit.counts['wrapped-category'] + audit.counts['wrapped-name'] + audit.counts['versioned-pool'], tvl_usd: snapshot.protocols.filter((p) => { const r = exclusionReason(p); return r !== null && r !== 'live-token'; }).reduce((a, p) => a + p.tvl_usd, 0), note: 'Wrapped, versioned or exchange-named records; named with reasons in the audit.' },
+    ],
+    held_out: heldOutValidation(snapshot, evidence, model),
+    odds_global_base: Math.round(oddsBaseRates(snapshot).global * 1000) / 1000,
   };
   return { board, radar };
 }

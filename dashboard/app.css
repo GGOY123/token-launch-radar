@@ -1,5 +1,3 @@
-/* Token Radar theme: components resolve colour, radius and spacing
-   through these tokens only. */
 :root{
 --bg:#141716;--surface:#1c1f1e;--surface-raised:#232726;--surface-sunken:#171a19;
 --line:#2e3533;--line-soft:#252b29;--ink:#eef2ee;--muted:#9fb0a4;--faint:#6d7f73;
