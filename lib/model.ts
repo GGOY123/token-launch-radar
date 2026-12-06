@@ -1,4 +1,4 @@
-// Token Radar model (radar-5): one sealed snapshot in, one ranked board out.
+// Token Radar model (radar-6): one sealed snapshot in, one ranked board out.
 //
 // The board is every protocol that records no token and is not a wrapped, staked or bridged
 // product of a token that already trades, a versioned pool of another protocol, or an exchange
@@ -95,7 +95,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, named in the dashboard and in board.json. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** Farm-verdict constants: the reward model the verdicts are costed against, stated on Method. */
 export const VERDICT = {
@@ -241,10 +241,19 @@ export interface TermVerdict {
   kept: boolean;
 }
 
-/** Two held-out tests for value and odds, the terms each kept, and the placebo that must fail. */
+/** Verdict counts if the farmer allocation were half or double the base assumption. */
+export interface SensitivityRow {
+  alloc: number;
+  farm: number;
+  thin: number;
+  skip: number;
+}
+
+/** Three held-out tests for value (two gating, one reported), odds tests, terms kept, placebo refused. */
 export interface ValidationStat {
   value_split: HeldOutTest;
   value_walk: HeldOutTest;
+  value_loco: HeldOutTest;
   loo_spearman: number;
   loo_median_log10_error: number;
   value_terms: TermVerdict[];
@@ -268,6 +277,7 @@ export interface IntegrityStat {
   board_n: number;
   split_xerr: number;
   walk_xerr: number;
+  loco_xerr: number;
   terms_kept: number;
   terms_total: number;
   placebo_failed: boolean;
@@ -298,6 +308,7 @@ export interface RadarData {
   excluded_examples: ExcludedRow[];
   lanes: LaneStat[];
   validation: ValidationStat;
+  sensitivity: SensitivityRow[];
   integrity: IntegrityStat;
   odds_global_base: number;
 }
@@ -1022,9 +1033,30 @@ export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, mod
     };
   };
   const oddsTerms = ODDS_TERMS.map(oddsVerdictOf);
+  // Third test, reported not gating: leave-one-category-out. Fit sector multiples on every
+  // category but one, predict the held-out category, pool all held-out predictions.
+  const locoCats = [...new Set(peers.map((p) => p.category))].sort();
+  const locoPred: number[] = [];
+  const locoActual: number[] = [];
+  for (const cat of locoCats) {
+    const train = peers.filter((p) => p.category !== cat);
+    const held = peers.filter((p) => p.category === cat);
+    if (held.length === 0) continue;
+    const fit = fitSectors(train);
+    for (const p of held) {
+      locoPred.push(predictWith(p, fit.bySector.get(p.sector) ?? fit.global, allTerms, false));
+      locoActual.push(p.mcap_usd);
+    }
+  }
   return {
     value_split: testScores.split,
     value_walk: testScores.walk,
+    value_loco: {
+      train_n: peers.length,
+      test_n: locoActual.length,
+      spearman: spearman(locoPred.map((v) => Math.log10(Math.max(1, v))), locoActual.map((v) => Math.log10(Math.max(1, v)))),
+      median_log10_error: medianLogError(locoPred, locoActual),
+    },
     loo_spearman: spearman(looPred.map((v) => Math.log10(Math.max(1, v))), peers.map((p) => Math.log10(Math.max(1, p.mcap_usd)))),
     loo_median_log10_error: medianLogError(looPred, peers.map((p) => p.mcap_usd)),
     value_terms: valueTerms,
@@ -1196,6 +1228,16 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       { name: 'Set aside', n: audit.counts.exchange + audit.counts['wrapped-category'] + audit.counts['wrapped-name'] + audit.counts['versioned-pool'], tvl_usd: snapshot.protocols.filter((p) => { const r = exclusionReason(p); return r !== null && r !== 'live-token'; }).reduce((a, p) => a + p.tvl_usd, 0), note: 'Wrapped, versioned or exchange-named records; named with reasons in the audit.' },
     ],
     validation,
+    sensitivity: [0.025, 0.05, 0.1].map((alloc) => {
+      const counts = { alloc, farm: 0, thin: 0, skip: 0 };
+      for (const r of board) {
+        const net = Math.round((r.farm_reward_usd * (alloc / VERDICT.farmer_allocation_share) - r.farm_gas_usd - r.farm_carry_usd) * 100) / 100;
+        if (net >= VERDICT.farm_net_floor_usd && net / r.farm_hours >= VERDICT.farm_hour_floor_usd) counts.farm += 1;
+        else if (net > 0) counts.thin += 1;
+        else counts.skip += 1;
+      }
+      return counts;
+    }),
     integrity: {
       accounted: board.length + audit.counts['live-token'] + audit.counts.exchange + audit.counts['wrapped-category'] + audit.counts['wrapped-name'] + audit.counts['versioned-pool'],
       total: snapshot.protocols.length,
@@ -1204,6 +1246,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       board_n: board.length,
       split_xerr: Math.round(Math.pow(10, validation.value_split.median_log10_error) * 100) / 100,
       walk_xerr: Math.round(Math.pow(10, validation.value_walk.median_log10_error) * 100) / 100,
+      loco_xerr: Math.round(Math.pow(10, validation.value_loco.median_log10_error) * 100) / 100,
       terms_kept: validation.kept_value_terms.length + validation.kept_odds_terms.length,
       terms_total: VALUE_TERMS.length + ODDS_TERMS.length,
       placebo_failed: !validation.value_placebo.kept && !validation.odds_placebo.kept,
