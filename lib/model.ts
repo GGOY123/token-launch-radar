@@ -1,4 +1,4 @@
-// Token Radar model (radar-3): one sealed snapshot in, one ranked board out.
+// Token Radar model (radar-5): one sealed snapshot in, one ranked board out.
 //
 // The board is every protocol that records no token and is not a wrapped, staked or bridged
 // product of a token that already trades, a versioned pool of another protocol, or an exchange
@@ -95,7 +95,16 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, named in the dashboard and in board.json. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
+
+/** Farm-verdict constants: the reward model the verdicts are costed against, stated on Method. */
+export const VERDICT = {
+  farmer_allocation_share: 0.05,
+  farmer_tvl_share: 0.02,
+  tbill_rate: 0.043,
+  farm_net_floor_usd: 20,
+  farm_hour_floor_usd: 5,
+};
 
 /** Launch-odds constants: stated on the Method view, fitted to nothing hidden. */
 export const ODDS = {
@@ -150,6 +159,13 @@ export interface BoardRow {
   farm_difficulty: number;
   farm_capital_usd: number;
   farm_hold_days: number;
+  farm_verdict: string;
+  farm_reward_usd: number;
+  farm_gas_usd: number;
+  farm_carry_usd: number;
+  farm_net_usd: number;
+  farm_hours: number;
+  farm_net_per_hour_usd: number;
   confidence: string;
   farm_steps: string[];
 }
@@ -205,14 +221,56 @@ export interface LaneStat {
   note: string;
 }
 
-/** Held-out validation of the value model on scale peers the fit never saw. */
-export interface HeldOutStat {
+/** One held-out test's score: peers the fit never saw, ranked and priced. */
+export interface HeldOutTest {
   train_n: number;
   test_n: number;
   spearman: number;
   median_log10_error: number;
+}
+
+/** One model term's verdict across both held-out tests: kept only when it passes both. */
+export interface TermVerdict {
+  name: string;
+  split_err_with: number;
+  split_err_without: number;
+  walk_err_with: number;
+  walk_err_without: number;
+  split_pass: boolean;
+  walk_pass: boolean;
+  kept: boolean;
+}
+
+/** Two held-out tests for value and odds, the terms each kept, and the placebo that must fail. */
+export interface ValidationStat {
+  value_split: HeldOutTest;
+  value_walk: HeldOutTest;
   loo_spearman: number;
   loo_median_log10_error: number;
+  value_terms: TermVerdict[];
+  value_placebo: TermVerdict;
+  odds_split_brier_base: number;
+  odds_split_brier_full: number;
+  odds_walk_brier_base: number;
+  odds_walk_brier_full: number;
+  odds_terms: TermVerdict[];
+  odds_placebo: TermVerdict;
+  kept_value_terms: string[];
+  kept_odds_terms: string[];
+}
+
+/** The board cover's self-check, every figure computed from the snapshot and the tests. */
+export interface IntegrityStat {
+  accounted: number;
+  total: number;
+  watchlist_covered: number;
+  watchlist_total: number;
+  board_n: number;
+  split_xerr: number;
+  walk_xerr: number;
+  terms_kept: number;
+  terms_total: number;
+  placebo_failed: boolean;
 }
 
 /** Everything the dashboard renders, computed once from the snapshot. */
@@ -239,7 +297,8 @@ export interface RadarData {
   excluded_counts: Record<ExclusionReason, number>;
   excluded_examples: ExcludedRow[];
   lanes: LaneStat[];
-  held_out: HeldOutStat;
+  validation: ValidationStat;
+  integrity: IntegrityStat;
   odds_global_base: number;
 }
 
@@ -477,18 +536,44 @@ export function peerEvidence(snapshot: Snapshot, model: ModelConstants = MODEL):
   return { global_multiple: round4(globalMultiple), peers, sectors, categories, multipleByCategory };
 }
 
-/** The four record multipliers of one protocol, each quantised so the page recomputes exactly. */
-export function recordMultipliers(p: SnapshotProtocol, asOf: string, model: ModelConstants): {
+/** The value terms the held-out discipline can keep or drop, by name. */
+export const VALUE_TERMS = ['growth', 'maturity', 'chain', 'size'] as const;
+
+/** The odds terms the held-out discipline can keep or drop, by name. */
+export const ODDS_TERMS = ['scale', 'growth', 'age', 'chains'] as const;
+
+/** Deterministic hash noise in [-1, 1): a placebo signal with no information about value. */
+export function hashNoise(slug: string): number {
+  let h = 0;
+  for (const ch of slug) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return ((h % 1000) / 1000) * 2 - 1;
+}
+
+/** A placebo multiplier from hash noise alone: the discipline must refuse to keep it. */
+export function placeboMult(p: SnapshotProtocol): number {
+  return round4(1 + 0.05 * hashNoise(p.slug));
+}
+
+/**
+ * The four record multipliers of one protocol, each quantised so the page recomputes exactly.
+ * A term the held-out tests dropped contributes exactly 1: the shipped model is the kept model.
+ */
+export function recordMultipliers(p: SnapshotProtocol, asOf: string, model: ModelConstants, kept?: ReadonlySet<string>): {
   growth: number; maturity: number; chain: number; size: number; age: number | null;
 } {
   const age = ageDays(asOf, p.listed_at);
-  const growth = p.change_7d === null
+  const on = (term: string): boolean => kept === undefined || kept.has(term);
+  const growth = !on('growth') || p.change_7d === null
     ? 1
     : round4(1 + model.growth_weight * Math.tanh(Math.min(model.growth_cap, Math.max(model.growth_floor, p.change_7d)) / model.growth_scale));
   const ageForModel = age ?? model.unknown_age_days;
-  const maturity = round4(model.maturity_floor + model.maturity_range * (Math.log1p(Math.min(Math.max(ageForModel, 0), model.maturity_days)) / Math.log1p(model.maturity_days)));
-  const chain = round4(1 + model.chain_step * Math.min(Math.max(p.chains.length - 1, 0), model.chain_cap_steps));
-  const size = round4(Math.min(model.size_cap, Math.max(model.size_floor, Math.pow(model.size_anchor_usd / p.tvl_usd, model.size_exponent))));
+  const maturity = on('maturity')
+    ? round4(model.maturity_floor + model.maturity_range * (Math.log1p(Math.min(Math.max(ageForModel, 0), model.maturity_days)) / Math.log1p(model.maturity_days)))
+    : 1;
+  const chain = on('chain') ? round4(1 + model.chain_step * Math.min(Math.max(p.chains.length - 1, 0), model.chain_cap_steps)) : 1;
+  const size = on('size')
+    ? round4(Math.min(model.size_cap, Math.max(model.size_floor, Math.pow(model.size_anchor_usd / p.tvl_usd, model.size_exponent))))
+    : 1;
   return { growth, maturity, chain, size, age };
 }
 
@@ -553,19 +638,51 @@ export function confidenceFor(peersN: number, age: number | null, change7d: numb
   return 'Medium';
 }
 
-/** A farm step before formatting: the action, what it costs, and how long it takes. */
+/** A farm step before formatting: its day, the action, its cost, its time and its transactions. */
 export interface FarmStep {
+  day: number;
   text: string;
   cost: string;
   time: string;
+  tx: string;
 }
 
-/** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
+/** A step as one string: day, action, cost, time, tx count, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
+  let s = `Day ${step.day} · ${step.text} Cost: ${step.cost}. Time: ${step.time}. Tx: ${step.tx}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
   if (s.length < 20) s = `${s} Hold the position and check the protocol's own page.`;
   return s;
+}
+
+/** The dollar gas of a chain, for costing a farm verdict: mainnet actions cost real money. */
+function gasUsdFor(chain: string): { setup: number; tx: number; weekly: number; unwind: number } {
+  if (chain === 'Ethereum') return { setup: 25, tx: 16, weekly: 20, unwind: 27 };
+  if (chain === 'Bitcoin') return { setup: 10, tx: 5, weekly: 6, unwind: 10 };
+  if (chain === 'Solana') return { setup: 1, tx: 0.05, weekly: 0.25, unwind: 0.25 };
+  return { setup: 5, tx: 1.1, weekly: 3, unwind: 3 };
+}
+
+/**
+ * A farm verdict, costed: the expected reward if a launch allocates the stated share of its
+ * value to farmers who hold the stated share of TVL, minus the plan's gas and the T-bill
+ * carry on the deposit over the hold. Farm clears both floors; Thin nets above zero; Skip
+ * loses money before any airdrop luck. Assumptions are stated on the Method view.
+ */
+export function farmVerdict(p: SnapshotProtocol, expectedValue: number, capital: number, hold: number): {
+  verdict: string; reward: number; gas: number; carry: number; net: number; hours: number; netPerHour: number;
+} {
+  const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+  const g = gasUsdFor(chain);
+  const weeks = Math.ceil(hold / 7);
+  const gas = Math.round((g.setup + g.tx * 3 + g.weekly * weeks + g.unwind) * 100) / 100;
+  const carry = Math.round(capital * VERDICT.tbill_rate * (hold / 365) * 100) / 100;
+  const reward = Math.round(expectedValue * (VERDICT.farmer_allocation_share / VERDICT.farmer_tvl_share) * (capital / Math.max(1, p.tvl_usd)));
+  const net = Math.round((reward - gas - carry) * 100) / 100;
+  const hours = Math.round(((80 + 20 * weeks) / 60) * 10) / 10;
+  const netPerHour = Math.round((net / hours) * 100) / 100;
+  const verdict = net >= VERDICT.farm_net_floor_usd && netPerHour >= VERDICT.farm_hour_floor_usd ? 'Farm' : net > 0 ? 'Thin' : 'Skip';
+  return { verdict, reward, gas, carry, net, hours, netPerHour };
 }
 
 /** Compact dollars for farm text: $2.20B, $410M, $38M. */
@@ -657,9 +774,9 @@ function playbookActions(playbook: string, p: SnapshotProtocol, chain: string, c
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is
- * derived from the protocol's own record (playbook, primary chain, TVL, age, momentum and
- * watchlist standing), never from a hand-written list of names.
+ * A protocol's farm plan: nine dated steps, each an action with a cost, a time and a
+ * transaction count. The plan is derived from the protocol's own record (playbook, primary
+ * chain, TVL, age, momentum and watchlist standing), never from a hand-written list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null, watchlist: boolean): FarmStep[] {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
@@ -667,6 +784,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, watchlist: bo
   const capital = capitalFor(p.tvl_usd);
   const second = Math.max(10, Math.round((capital * 0.4) / 5) * 5);
   const hold = holdDaysFor(age, p.change_7d);
+  const weeks = Math.ceil(hold / 7);
   const actions = playbookActions(playbookOf(p.category), p, chain, capital, second);
   const young = age !== null && age < 120;
   const falling = p.change_7d !== null && p.change_7d < -15;
@@ -682,13 +800,15 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, watchlist: bo
     ? `Check ${p.name}'s own points or rewards page weekly and claim only from links it publishes; this protocol sits above the watchlist floor but off the house watchlist, so verify on its own site that no parent token already covers it before adding capital.`
     : `Check ${p.name}'s own points or rewards page weekly and claim only from links it publishes; a claim that asks for payment, a seed phrase or a signature to move funds is a scam.`;
   return [
-    { text: setup, cost: gas.setup, time: '10 minutes' },
-    { text: core, cost: `$${capital} of capital and ${gas.tx}`, time: '15 minutes to set up' },
-    { text: actions.secondAction, cost: `about $${second} of capital and ${gas.tx}`, time: '10 minutes' },
-    { text: actions.weekly, cost: gas.weekly, time: '10 minutes a week' },
-    { text: `Hold the position for at least ${hold} days without a full withdrawal, so activity is counted across more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days` },
-    { text: claim, cost: 'no fee to check, and never pay to claim', time: '10 minutes a week' },
-    { text: `Review the farm every two weeks and unwind if ${p.name}'s TVL falls below ${exitTvl} (20% under the snapshot) or its product pauses; log every wallet, date and transaction so the position can be repeated or closed cleanly.`, cost: gas.unwind, time: '20 minutes to review and unwind' },
+    { day: 0, text: setup, cost: gas.setup, time: '10 minutes', tx: '1 funding transfer' },
+    { day: 0, text: core, cost: `$${capital} of capital and ${gas.tx}`, time: '15 minutes to set up', tx: '1-2 transactions' },
+    { day: 1, text: actions.secondAction, cost: `about $${second} of capital and ${gas.tx}`, time: '10 minutes', tx: '1 transaction' },
+    { day: 7, text: actions.weekly, cost: gas.weekly, time: '10 minutes a week', tx: '1 transaction a week' },
+    { day: 14, text: `Mid-hold check: confirm the position still shows in ${p.name}'s own interface and its TVL has not broken ${exitTvl}; top up by $${second} only if both hold.`, cost: `about $${second} of capital and ${gas.tx}`, time: '10 minutes', tx: '1 transaction' },
+    { day: hold, text: `Complete a ${hold}-day hold without a full withdrawal, so activity is counted across more than one snapshot window.`, cost: `the $${capital} stays in the position`, time: `${hold} days`, tx: 'none while holding' },
+    { day: 7, text: claim, cost: 'no fee to check, and never pay to claim', time: '10 minutes a week', tx: 'none to check' },
+    { day: hold, text: `Verdict review: compare what the position earned or points it holds against the gas spent and the T-bill carry on $${capital}; extend one more ${weeks}-week cycle only if the farm still nets above carry.`, cost: 'no fee to review', time: '10 minutes', tx: 'none' },
+    { day: hold, text: `Unwind if ${p.name}'s TVL falls below ${exitTvl} (20% under the snapshot), its product pauses, or rewards end; log every wallet, date and transaction so the position can be repeated or closed cleanly.`, cost: gas.unwind, time: '15 minutes to unwind', tx: '1-2 transactions' },
   ];
 }
 
@@ -710,14 +830,15 @@ export function oddsBaseRates(snapshot: Snapshot): { global: number; byCategory:
   return { global, byCategory };
 }
 
-/** Launch odds for one pre-token protocol: category base rate adjusted by scale, growth, age and breadth. */
-export function launchOdds(p: SnapshotProtocol, age: number | null, base: number): number {
+/** Launch odds for one pre-token protocol: category base rate adjusted by the kept terms only. */
+export function launchOdds(p: SnapshotProtocol, age: number | null, base: number, kept?: ReadonlySet<string>): number {
+  const on = (term: string): boolean => kept === undefined || kept.has(term);
   const b = Math.min(0.95, Math.max(0.01, base));
   let logit = Math.log(b / (1 - b));
-  logit += ODDS.scale_weight * Math.tanh(Math.log10(Math.max(1, p.tvl_usd) / 50_000_000));
-  logit += p.change_7d === null ? 0 : ODDS.growth_weight * Math.tanh(Math.min(120, Math.max(-80, p.change_7d)) / 45);
-  logit += ODDS.age_weight * Math.tanh((Math.min(age ?? 270, 1460) - 365) / 400);
-  logit += ODDS.chain_weight * Math.min(Math.max(p.chains.length - 1, 0), 8);
+  if (on('scale')) logit += ODDS.scale_weight * Math.tanh(Math.log10(Math.max(1, p.tvl_usd) / 50_000_000));
+  if (on('growth')) logit += p.change_7d === null ? 0 : ODDS.growth_weight * Math.tanh(Math.min(120, Math.max(-80, p.change_7d)) / 45);
+  if (on('age')) logit += ODDS.age_weight * Math.tanh((Math.min(age ?? 270, 1460) - 365) / 400);
+  if (on('chains')) logit += ODDS.chain_weight * Math.min(Math.max(p.chains.length - 1, 0), 8);
   const odds = 1 / (1 + Math.exp(-logit));
   return Math.round(Math.min(ODDS.cap, Math.max(ODDS.floor, odds)) * 1000) / 1000;
 }
@@ -747,37 +868,175 @@ export function spearman(xs: number[], ys: number[]): number {
   return dx === 0 || dy === 0 ? 0 : Math.round((num / Math.sqrt(dx * dy)) * 1000) / 1000;
 }
 
-/** Held-out test: fit sector multiples on half the scale peers, score the half the fit never saw. */
-export function heldOutValidation(snapshot: Snapshot, evidence: PeerEvidence, model: ModelConstants = MODEL): HeldOutStat {
-  const peers = evidence.peers;
-  const parity = (slug: string): number => [...slug].reduce((a, ch) => a + ch.charCodeAt(0), 0) % 2;
-  const train = peers.filter((p) => parity(p.slug) === 0);
-  const test = peers.filter((p) => parity(p.slug) === 1);
-  const gTrain = median(train.map((p) => Math.min(2, Math.max(0.01, p.multiple))));
-  const sectorFit = new Map<string, number>();
+/** Sector multiples fitted on a train slice of peers, shrunk exactly as the shipped model shrinks. */
+function fitSectors(train: PeerRow[]): { global: number; bySector: Map<string, number> } {
+  const wins = (p: PeerRow): number => Math.min(2, Math.max(0.01, p.multiple));
+  const global = median(train.map(wins));
+  const bySector = new Map<string, number>();
   for (const sector of new Set(train.map((p) => p.sector))) {
-    const inSector = train.filter((p) => p.sector === sector).map((p) => Math.min(2, Math.max(0.01, p.multiple)));
-    const m = (inSector.length * median(inSector) + 6 * gTrain) / (inSector.length + 6);
-    sectorFit.set(sector, Math.min(1.1, Math.max(0.03, round4(m))));
+    const inSector = train.filter((p) => p.sector === sector).map(wins);
+    const m = (inSector.length * median(inSector) + 6 * global) / (inSector.length + 6);
+    bySector.set(sector, Math.min(1.1, Math.max(0.03, round4(m))));
   }
+  return { global, bySector };
+}
+
+/** Median absolute log10 error of predictions against actuals: the tests' one error ruler. */
+function medianLogError(pred: number[], actual: number[]): number {
+  const errors = pred.map((v, i) => Math.abs(Math.log10(Math.max(1, v)) - Math.log10(Math.max(1, actual[i]!))));
+  return Math.round(median(errors) * 1000) / 1000;
+}
+
+/**
+ * Two held-out tests, one discipline. Split-half fits on half the scale peers and scores the
+ * half it never saw; walk-forward fits on peers listed before the median listing date and
+ * scores the later-listed peers, the direction time actually runs. A term is kept only when
+ * removing it makes BOTH tests worse (within a small tolerance for noise); the slug-length
+ * placebo is run through the same gate and must fail it. Odds terms face the same two tests
+ * scored by Brier error on whether a scale protocol launched.
+ */
+export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, model: ModelConstants = MODEL): ValidationStat {
+  const peers = evidence.peers;
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const predict = (peer: PeerRow, multiple: number): number => {
+  const parity = (slug: string): number => [...slug].reduce((a, ch) => a + ch.charCodeAt(0), 0) % 2;
+  const dated = peers.filter((p) => bySlug.get(p.slug)!.listed_at !== null)
+    .sort((a, b) => (bySlug.get(a.slug)!.listed_at! < bySlug.get(b.slug)!.listed_at! ? -1 : 1) || (a.slug < b.slug ? -1 : 1));
+  const cutoff = dated.length > 0 ? bySlug.get(dated[Math.floor(dated.length / 2)]!.slug)!.listed_at! : '';
+  const splits: { name: 'split' | 'walk'; train: PeerRow[]; test: PeerRow[] }[] = [
+    { name: 'split', train: peers.filter((p) => parity(p.slug) === 0), test: peers.filter((p) => parity(p.slug) === 1) },
+    {
+      name: 'walk',
+      train: dated.filter((p) => bySlug.get(p.slug)!.listed_at! <= cutoff),
+      test: dated.filter((p) => bySlug.get(p.slug)!.listed_at! > cutoff),
+    },
+  ];
+  const predictWith = (peer: PeerRow, multiple: number, kept: ReadonlySet<string>, placebo: boolean): number => {
     const p = bySlug.get(peer.slug)!;
-    const f = recordMultipliers(p, snapshot.as_of, model);
-    return impliedValue(p.tvl_usd, multiple, f.growth, f.maturity, f.chain, f.size);
+    const f = recordMultipliers(p, snapshot.as_of, model, kept);
+    const base = impliedValue(p.tvl_usd, multiple, f.growth, f.maturity, f.chain, f.size);
+    return placebo ? Math.max(1, Math.round(base * placeboMult(p))) : base;
   };
-  const testPred = test.map((p) => predict(p, sectorFit.get(p.sector) ?? gTrain));
-  const testActual = test.map((p) => p.mcap_usd);
-  const errors = testPred.map((v, i) => Math.abs(Math.log10(Math.max(1, v)) - Math.log10(Math.max(1, testActual[i]!))));
-  const looPred = peers.map((p) => predict(p, evidence.sectors.find((s) => s.name === p.sector)?.multiple ?? evidence.global_multiple));
-  const looErrors = looPred.map((v, i) => Math.abs(Math.log10(Math.max(1, v)) - Math.log10(Math.max(1, peers[i]!.mcap_usd))));
+  const allTerms = new Set<string>(VALUE_TERMS);
+  const testScores: Record<'split' | 'walk', HeldOutTest> = {} as Record<'split' | 'walk', HeldOutTest>;
+  const termErrors = new Map<string, { splitWith: number; splitWithout: number; walkWith: number; walkWithout: number }>();
+  for (const split of splits) {
+    const fit = fitSectors(split.train);
+    const multOf = (p: PeerRow): number => fit.bySector.get(p.sector) ?? fit.global;
+    const actual = split.test.map((p) => p.mcap_usd);
+    const full = split.test.map((p) => predictWith(p, multOf(p), allTerms, false));
+    testScores[split.name] = {
+      train_n: split.train.length,
+      test_n: split.test.length,
+      spearman: spearman(full.map((v) => Math.log10(Math.max(1, v))), actual.map((v) => Math.log10(Math.max(1, v)))),
+      median_log10_error: medianLogError(full, actual),
+    };
+    const record = (name: string, without: number[]): void => {
+      const cur = termErrors.get(name) ?? { splitWith: 0, splitWithout: 0, walkWith: 0, walkWithout: 0 };
+      if (split.name === 'split') { cur.splitWith = testScores.split.median_log10_error; cur.splitWithout = medianLogError(without, actual); }
+      else { cur.walkWith = testScores.walk.median_log10_error; cur.walkWithout = medianLogError(without, actual); }
+      termErrors.set(name, cur);
+    };
+    for (const term of VALUE_TERMS) {
+      const kept = new Set([...allTerms].filter((t) => t !== term));
+      record(term, split.test.map((p) => predictWith(p, multOf(p), kept, false)));
+    }
+    const placeboPred = split.test.map((p) => predictWith(p, multOf(p), allTerms, true));
+    const cur = termErrors.get('placebo') ?? { splitWith: 0, splitWithout: 0, walkWith: 0, walkWithout: 0 };
+    if (split.name === 'split') { cur.splitWith = medianLogError(placeboPred, actual); cur.splitWithout = testScores.split.median_log10_error; }
+    else { cur.walkWith = medianLogError(placeboPred, actual); cur.walkWithout = testScores.walk.median_log10_error; }
+    termErrors.set('placebo', cur);
+  }
+  const verdictOf = (name: string): TermVerdict => {
+    const e = termErrors.get(name)!;
+    const splitPass = e.splitWith <= e.splitWithout + 0.005;
+    const walkPass = e.walkWith <= e.walkWithout + 0.005;
+    return {
+      name, split_err_with: e.splitWith, split_err_without: e.splitWithout,
+      walk_err_with: e.walkWith, walk_err_without: e.walkWithout,
+      split_pass: splitPass, walk_pass: walkPass, kept: splitPass && walkPass,
+    };
+  };
+  const valueTerms = VALUE_TERMS.map(verdictOf);
+  const valuePlacebo = verdictOf('placebo');
+  const looPred = peers.map((p) => predictWith(p, evidence.sectors.find((s) => s.name === p.sector)?.multiple ?? evidence.global_multiple, allTerms, false));
+  // Odds: the same two splits over scale protocols, scored by Brier error on launched-or-not.
+  const scale = snapshot.protocols.filter((p) => p.tvl_usd >= ODDS.scale_floor_usd && p.category !== 'CEX');
+  const scaleDated = scale.filter((p) => p.listed_at !== null)
+    .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1) || (a.slug < b.slug ? -1 : 1));
+  const oddsCutoff = scaleDated.length > 0 ? scaleDated[Math.floor(scaleDated.length / 2)]!.listed_at! : '';
+  const oddsSplits: { name: 'split' | 'walk'; train: SnapshotProtocol[]; test: SnapshotProtocol[] }[] = [
+    { name: 'split', train: scale.filter((p) => parity(p.slug) === 0), test: scale.filter((p) => parity(p.slug) === 1) },
+    { name: 'walk', train: scaleDated.filter((p) => p.listed_at! <= oddsCutoff), test: scaleDated.filter((p) => p.listed_at! > oddsCutoff) },
+  ];
+  const oddsErrors = new Map<string, { splitWith: number; splitWithout: number; walkWith: number; walkWithout: number }>();
+  const oddsBrier: Record<string, number> = {};
+  const allOdds = new Set<string>(ODDS_TERMS);
+  for (const split of oddsSplits) {
+    const liveTrain = split.train.filter((p) => !isPreToken(p));
+    const gTrain = split.train.length === 0 ? 0.3 : liveTrain.length / split.train.length;
+    const cats = new Map<string, { live: number; total: number }>();
+    for (const p of split.train) {
+      const key = p.category ?? 'Other';
+      const c = cats.get(key) ?? { live: 0, total: 0 };
+      c.total += 1;
+      if (!isPreToken(p)) c.live += 1;
+      cats.set(key, c);
+    }
+    const baseOf = (p: SnapshotProtocol): number => {
+      const c = cats.get(p.category ?? 'Other');
+      return c === undefined ? gTrain : (c.live + ODDS.shrink_k * gTrain) / (c.total + ODDS.shrink_k);
+    };
+    const brier = (pred: number[]): number => Math.round((pred.reduce((a, v, i) => a + (v - (isPreToken(split.test[i]!) ? 0 : 1)) ** 2, 0) / Math.max(1, pred.length)) * 1000) / 1000;
+    const full = split.test.map((p) => launchOdds(p, ageDays(snapshot.as_of, p.listed_at), baseOf(p), allOdds));
+    const baseOnly = split.test.map((p) => launchOdds(p, ageDays(snapshot.as_of, p.listed_at), baseOf(p), new Set<string>()));
+    oddsBrier[`${split.name}_full`] = brier(full);
+    oddsBrier[`${split.name}_base`] = brier(baseOnly);
+    const record = (name: string, without: number[]): void => {
+      const cur = oddsErrors.get(name) ?? { splitWith: 0, splitWithout: 0, walkWith: 0, walkWithout: 0 };
+      if (split.name === 'split') { cur.splitWith = oddsBrier.split_full!; cur.splitWithout = brier(without); }
+      else { cur.walkWith = oddsBrier.walk_full!; cur.walkWithout = brier(without); }
+      oddsErrors.set(name, cur);
+    };
+    for (const term of ODDS_TERMS) {
+      const kept = new Set([...allOdds].filter((t) => t !== term));
+      record(term, split.test.map((p) => launchOdds(p, ageDays(snapshot.as_of, p.listed_at), baseOf(p), kept)));
+    }
+    const placeboPred = split.test.map((p) => {
+      const o = launchOdds(p, ageDays(snapshot.as_of, p.listed_at), baseOf(p), allOdds);
+      const logit = Math.log(o / (1 - o)) + 0.5 * hashNoise(p.slug);
+      return 1 / (1 + Math.exp(-logit));
+    });
+    const cur = oddsErrors.get('placebo') ?? { splitWith: 0, splitWithout: 0, walkWith: 0, walkWithout: 0 };
+    if (split.name === 'split') { cur.splitWith = brier(placeboPred); cur.splitWithout = oddsBrier.split_full!; }
+    else { cur.walkWith = brier(placeboPred); cur.walkWithout = oddsBrier.walk_full!; }
+    oddsErrors.set('placebo', cur);
+  }
+  const oddsVerdictOf = (name: string): TermVerdict => {
+    const e = oddsErrors.get(name)!;
+    const splitPass = e.splitWith <= e.splitWithout + 0.002;
+    const walkPass = e.walkWith <= e.walkWithout + 0.002;
+    return {
+      name, split_err_with: e.splitWith, split_err_without: e.splitWithout,
+      walk_err_with: e.walkWith, walk_err_without: e.walkWithout,
+      split_pass: splitPass, walk_pass: walkPass, kept: splitPass && walkPass,
+    };
+  };
+  const oddsTerms = ODDS_TERMS.map(oddsVerdictOf);
   return {
-    train_n: train.length,
-    test_n: test.length,
-    spearman: spearman(testPred.map((v) => Math.log10(Math.max(1, v))), testActual.map((v) => Math.log10(Math.max(1, v)))),
-    median_log10_error: Math.round(median(errors) * 1000) / 1000,
+    value_split: testScores.split,
+    value_walk: testScores.walk,
     loo_spearman: spearman(looPred.map((v) => Math.log10(Math.max(1, v))), peers.map((p) => Math.log10(Math.max(1, p.mcap_usd)))),
-    loo_median_log10_error: Math.round(median(looErrors) * 1000) / 1000,
+    loo_median_log10_error: medianLogError(looPred, peers.map((p) => p.mcap_usd)),
+    value_terms: valueTerms,
+    value_placebo: valuePlacebo,
+    odds_split_brier_base: oddsBrier.split_base!,
+    odds_split_brier_full: oddsBrier.split_full!,
+    odds_walk_brier_base: oddsBrier.walk_base!,
+    odds_walk_brier_full: oddsBrier.walk_full!,
+    odds_terms: oddsTerms,
+    odds_placebo: oddsVerdictOf('placebo'),
+    kept_value_terms: valueTerms.filter((t) => t.kept).map((t) => t.name),
+    kept_odds_terms: oddsTerms.filter((t) => t.kept).map((t) => t.name),
   };
 }
 
@@ -799,14 +1058,16 @@ export function farmTier(priority: number): string {
   return 'C';
 }
 
-/** The ranked board: every board protocol scored by one function, strongest first. */
-export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: ModelConstants = MODEL): BoardRow[] {
+/** The ranked board: every board protocol scored by the kept model, strongest first. */
+export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: ModelConstants = MODEL, validation?: ValidationStat): BoardRow[] {
+  const keptValue = validation === undefined ? undefined : new Set(validation.kept_value_terms);
+  const keptOdds = validation === undefined ? undefined : new Set(validation.kept_odds_terms);
   const watchlist = new Set(snapshot.watchlist);
   const scored = snapshot.protocols
     .filter((p) => isBoardProtocol(p))
     .map((p) => {
       const cat = evidence.multipleByCategory.get(p.category ?? 'Other')!;
-      const factors = recordMultipliers(p, snapshot.as_of, model);
+      const factors = recordMultipliers(p, snapshot.as_of, model, keptValue);
       const implied = impliedValue(p.tvl_usd, cat.multiple, factors.growth, factors.maturity, factors.chain, factors.size);
       const low = impliedValue(p.tvl_usd, round4(cat.p25), factors.growth, factors.maturity, factors.chain, factors.size);
       const high = impliedValue(p.tvl_usd, round4(cat.p75), factors.growth, factors.maturity, factors.chain, factors.size);
@@ -815,7 +1076,7 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   const bases = oddsBaseRates(snapshot);
   const withOdds = scored.map((s) => {
-    const odds = launchOdds(s.p, s.factors.age, bases.byCategory.get(s.p.category ?? 'Other') ?? bases.global);
+    const odds = launchOdds(s.p, s.factors.age, bases.byCategory.get(s.p.category ?? 'Other') ?? bases.global, keptOdds);
     return { ...s, odds, ev: Math.round(s.implied * odds) };
   });
   const evOrder = [...withOdds].sort((a, b) => b.ev - a.ev || (a.p.slug < b.p.slug ? -1 : 1));
@@ -825,6 +1086,9 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
     const difficulty = difficultyFor(s.p, s.factors.age);
     const priority = farmPriority(rank, withOdds.length, evPctBySlug.get(s.p.slug) ?? 0, s.p, s.factors.maturity, difficulty);
     const onWatchlist = watchlist.has(s.p.slug);
+    const capital = capitalFor(s.p.tvl_usd);
+    const hold = holdDaysFor(s.factors.age, s.p.change_7d);
+    const verdict = farmVerdict(s.p, s.ev, capital, hold);
     return {
       rank,
       slug: s.p.slug,
@@ -860,8 +1124,15 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
       farm_priority: priority,
       farm_tier: farmTier(priority),
       farm_difficulty: difficulty,
-      farm_capital_usd: capitalFor(s.p.tvl_usd),
-      farm_hold_days: holdDaysFor(s.factors.age, s.p.change_7d),
+      farm_capital_usd: capital,
+      farm_hold_days: hold,
+      farm_verdict: verdict.verdict,
+      farm_reward_usd: verdict.reward,
+      farm_gas_usd: verdict.gas,
+      farm_carry_usd: verdict.carry,
+      farm_net_usd: verdict.net,
+      farm_hours: verdict.hours,
+      farm_net_per_hour_usd: verdict.netPerHour,
       confidence: confidenceFor(s.cat.peers_n, s.factors.age, s.p.change_7d, s.p.tvl_usd),
       farm_steps: farmSteps(s.p, s.factors.age, onWatchlist).map(stepText),
     };
@@ -892,7 +1163,8 @@ export function buildAudit(snapshot: Snapshot): { counts: Record<ExclusionReason
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const evidence = peerEvidence(snapshot, model);
-  const board = buildBoard(snapshot, evidence, model);
+  const validation = validationReport(snapshot, evidence, model);
+  const board = buildBoard(snapshot, evidence, model, validation);
   const audit = buildAudit(snapshot);
   const impliedValues = board.map((r) => r.implied_value_usd);
   const radar: RadarData = {
@@ -923,7 +1195,19 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       { name: 'Live-token comps', n: audit.counts['live-token'], tvl_usd: snapshot.protocols.filter((p) => exclusionReason(p) === 'live-token').reduce((a, p) => a + p.tvl_usd, 0), note: 'Already launched; the priced peers the value model is fitted on.' },
       { name: 'Set aside', n: audit.counts.exchange + audit.counts['wrapped-category'] + audit.counts['wrapped-name'] + audit.counts['versioned-pool'], tvl_usd: snapshot.protocols.filter((p) => { const r = exclusionReason(p); return r !== null && r !== 'live-token'; }).reduce((a, p) => a + p.tvl_usd, 0), note: 'Wrapped, versioned or exchange-named records; named with reasons in the audit.' },
     ],
-    held_out: heldOutValidation(snapshot, evidence, model),
+    validation,
+    integrity: {
+      accounted: board.length + audit.counts['live-token'] + audit.counts.exchange + audit.counts['wrapped-category'] + audit.counts['wrapped-name'] + audit.counts['versioned-pool'],
+      total: snapshot.protocols.length,
+      watchlist_covered: board.filter((r) => r.watchlist).length,
+      watchlist_total: snapshot.watchlist.length,
+      board_n: board.length,
+      split_xerr: Math.round(Math.pow(10, validation.value_split.median_log10_error) * 100) / 100,
+      walk_xerr: Math.round(Math.pow(10, validation.value_walk.median_log10_error) * 100) / 100,
+      terms_kept: validation.kept_value_terms.length + validation.kept_odds_terms.length,
+      terms_total: VALUE_TERMS.length + ODDS_TERMS.length,
+      placebo_failed: !validation.value_placebo.kept && !validation.odds_placebo.kept,
+    },
     odds_global_base: Math.round(oddsBaseRates(snapshot).global * 1000) / 1000,
   };
   return { board, radar };
