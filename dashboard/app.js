@@ -67,7 +67,7 @@ function fmtNet(n) { return (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2); }
 function fmtNetHr(n) { return fmtNet(n) + '/hr'; }
 function whyRanked(row) {
  var m = row.model;
- var parts = [fmtUsd(row.tvl_usd) + ' TVL at ' + row.sector + ' multiple ' + fmtMult(m.peer_multiple) + ' (' + m.multiple_basis + ')'];
+ var parts = [fmtUsd(row.tvl_usd) + ' TVL at curve multiple ' + fmtMult(m.peer_multiple) + ' (' + m.multiple_basis + ')'];
  parts.push(row.change_7d === null ? 'growth unreported' : fmtPct(row.change_7d) + ' growth (' + fmtMult(m.growth_multiplier) + ')');
  parts.push(row.age_days === null ? 'age unreported (270d)' : fmtAge(row.age_days) + ' tokenless (' + fmtMult(m.maturity_multiplier) + ')');
  parts.push(Math.round(row.launch_odds * 100) + '% launch odds, EV ' + fmtUsd(row.expected_value_usd));
@@ -172,7 +172,7 @@ function hero() {
  return el('section', { class: 'hero' },
   el('div', null,
    el('h1', { text: DATA.board_size + ' pre-token protocols, ranked by what their launch would be worth' }),
-   el('p', null, 'Every snapshot protocol that records no token and is not a wrapped, staked or bridged product of one that trades. ', el('b', { text: 'Implied value' }), ' prices each record at fitted live-token multiples; ', el('b', { text: 'launch odds' }), ' rates how likely a launch is; ', el('b', { text: 'farm verdicts' }), ' net the reward against gas and T-bill carry at your budget. Every term survived the held-out tests or was dropped; a third test is reported alongside.')),
+   el('p', null, 'Every snapshot protocol that records no token and is not a wrapped, staked or bridged product of one that trades. ', el('b', { text: 'Implied value' }), ' prices each record on a size curve fitted to live-token peers; ', el('b', { text: 'launch odds' }), ' rates how likely a launch is; ', el('b', { text: 'farm verdicts' }), ' net the reward against gas and T-bill carry at your budget. Every term survived the held-out tests or was dropped; a third test is reported alongside.')),
   el('div', { class: 'kpis' },
    el('div', { class: 'kpi hl' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('small', { text: 'every house slug ranked' }), el('span', { class: 'chip up', text: '100% coverage' })),
    el('div', { class: 'kpi' }, el('span', { text: 'Pre-token protocols' }), el('b', { text: String(DATA.board_size) }), el('small', { text: DATA.early_size + ' early, below the floor' }), el('span', { class: 'chip flat', text: DATA.above_floor_off_watchlist + ' above floor, flagged' })),
@@ -197,7 +197,7 @@ function integrityStrip() {
 }
 function formulaStrip() {
  var kept = DATA.validation.kept_value_terms;
- var parts = ['TVL', 'peer multiple'];
+ var parts = ['TVL', 'curve multiple'];
  if (kept.indexOf('growth') >= 0) parts.push('growth');
  if (kept.indexOf('maturity') >= 0) parts.push('maturity');
  if (kept.indexOf('chain') >= 0) parts.push('chains');
@@ -314,7 +314,7 @@ function boardTable(list) {
  var tbody = el('tbody');
  list.forEach(function (r) { tbody.appendChild(boardRowEl(r, maxLog, minLog)); });
  return el('div', { class: 'table-wrap' }, el('table', { class: 'board-table' },
-  el('thead', null, el('tr', null, sortHeader('rank', 'Rank'), sortHeader('name', 'Protocol'), sortHeader('tvl', 'TVL'), sortHeader('growth', '7d'), sortHeader('multiple', 'Peer x'), sortHeader('odds', 'Launch odds · EV'), sortHeader('rank', 'Implied value (range)'), sortHeader('net', 'Farm verdict · net/hr'), el('th', { scope: 'col', text: 'Difficulty' }))),
+  el('thead', null, el('tr', null, sortHeader('rank', 'Rank'), sortHeader('name', 'Protocol'), sortHeader('tvl', 'TVL'), sortHeader('growth', '7d'), sortHeader('multiple', 'Curve x'), sortHeader('odds', 'Launch odds · EV'), sortHeader('rank', 'Implied value (range)'), sortHeader('net', 'Farm verdict · net/hr'), el('th', { scope: 'col', text: 'Difficulty' }))),
   tbody));
 }
 function boardView() {
@@ -382,10 +382,10 @@ function compsView() {
    el('h2', { text: 'Live comps: what the market pays per TVL dollar' }),
    el('p', { text: DATA.peers_n + ' protocols trade at $25M+ TVL, so mcap/TVL is evidence. They calibrate; they are never ranked.' }))),
   el('div', { class: 'grid2' },
-   el('div', { class: 'card' }, el('h3', { text: 'Sector multiples applied to the board' }), sectorRows,
-    el('p', { class: 'sub', style: 'margin-top:9px', text: 'Sector medians shrink toward ' + fmtMult(DATA.global_multiple) + ' (k=' + DATA.model.shrink_k + '); thin categories blend to sector.' })),
+   el('div', { class: 'card' }, el('h3', { text: 'Size curve by sector, at $50M TVL' }), sectorRows,
+    el('p', { class: 'sub', style: 'margin-top:9px', text: 'Multiple = 10^(' + DATA.curve.a + ' ' + DATA.curve.b + ' x log10 TVL + sector offset), fitted on ' + DATA.peers_n + ' scale peers; offsets shrink k=' + DATA.model.offset_shrink_k + '.' })),
    el('div', { class: 'card' }, el('h3', { text: 'How to read a multiple' }),
-    el('p', { text: 'x0.250 = 25 cents of token value per TVL dollar. Pricing is by category and sector, never one flat rate.' }))),
+    el('p', { text: 'x0.250 = 25 cents of token value per TVL dollar. The multiple falls as TVL grows; sector offsets shift it up or down, never one flat rate.' }))),
   el('div', { class: 'table-wrap', style: 'margin-top:14px' }, el('table', null,
    el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Live-token peer' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Multiple' }), el('th', { scope: 'col', text: '7d' }))),
    tbody)));
@@ -436,20 +436,20 @@ function methodView() {
   el('div', { class: 'grid2' },
    el('div', { class: 'card' }, el('h3', { text: 'The formula (' + DATA.model_version + ')' }),
     el('div', { class: 'formula' },
-     'implied = round(tvl x peerMultiple x keptTerms)',
+     'implied = round(tvl x curveMultiple x keptTerms)',
      el('br'), el('span', { class: 'c', text: 'growth = 1 + ' + m.growth_weight + ' x tanh(clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / ' + m.growth_scale + '); unreported = 1' }),
      el('br'), el('span', { class: 'c', text: 'maturity = ' + m.maturity_floor + ' + ' + m.maturity_range + ' x ln(1+min(age,' + m.maturity_days + ')) / ln(' + (m.maturity_days + 1) + '); unknown = ' + m.unknown_age_days + 'd' }),
      el('br'), el('span', { class: 'c', text: 'size = clamp((' + fmtUsd(m.size_anchor_usd) + ' / tvl)^' + m.size_exponent + ', ' + m.size_floor + ', ' + m.size_cap + ')' }),
-     el('br'), el('span', { class: 'c', text: 'peerMultiple: scale-peer median (winsorised [' + m.winsor_low + ', ' + m.winsor_high + ']), shrunk k=' + m.shrink_k + ', clamped [' + m.multiple_floor + ', ' + m.multiple_cap + ']' }),
+     el('br'), el('span', { class: 'c', text: 'curveMultiple: 10^(' + DATA.curve.a + ' ' + DATA.curve.b + ' x log10(tvl) + sectorOffset), OLS on winsorised [' + m.winsor_low + ', ' + m.winsor_high + '] scale-peer multiples, clamped [' + m.multiple_floor + ', ' + m.multiple_cap + ']' }),
      el('br'), el('span', { class: 'c', text: 'odds = logistic(category base + kept terms: 0.5 tanh(g7d/45) + 0.3 tanh((age-365)/400)), clamped [2%, 85%]; base = launched share at $25M+ scale (global ' + Math.round(DATA.odds_global_base * 100) + '%), shrunk k=8' }),
      el('br'), el('span', { class: 'c', text: 'verdict: reward = EV x 2.5 x capital/TVL (5% farmer allocation, farmers 2% of TVL); net = reward - gas - 4.3% T-bill carry; Farm >= $20 and >= $5/hr' })),
     validationBlock()),
    el('div', { class: 'card' }, el('h3', { text: 'Implied value distribution' }), hist,
-    el('p', { class: 'sub', style: 'margin-top:8px', text: 'Median ' + fmtUsd(DATA.median_implied_usd) + '. Ranges: sector quartiles, widened to include the estimate.' }),
+    el('p', { class: 'sub', style: 'margin-top:8px', text: 'Median ' + fmtUsd(DATA.median_implied_usd) + '. Ranges: curve residual quartiles (x' + Math.pow(10, DATA.curve.resid_p25).toFixed(2) + ' to x' + Math.pow(10, DATA.curve.resid_p75).toFixed(2) + '), widened to include the estimate.' }),
     el('h3', { style: 'margin-top:14px', text: 'Limits, stated plainly' }),
     el('p', { text: 'TVL can be mercenary, seven days is short, odds are a base-rate model not a promise. Off-watchlist rows may carry a parent record; flagged, not hidden.' }))),
-  el('div', { class: 'card', style: 'margin-top:14px' }, el('h3', { text: 'Category multiples and their evidence' }),
-   el('p', { class: 'sub', text: 'Peers: $25M+ TVL with recorded mcap. 4+ price from their own median; thinner blends to sector.' }),
+  el('div', { class: 'card', style: 'margin-top:14px' }, el('h3', { text: 'Category evidence beside the curve' }),
+   el('p', { class: 'sub', text: 'Peers: $25M+ TVL with recorded mcap. Applied multiple shown at the $50M anchor; each row prices at its own TVL on the curve.' }),
    el('table', { class: 'mini' },
     el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Sector' }), el('th', { scope: 'col', text: 'Board' }), el('th', { scope: 'col', text: 'Peers' }), el('th', { scope: 'col', text: 'Peer median' }), el('th', { scope: 'col', text: 'Applied' }), el('th', { scope: 'col', text: 'Basis' }))),
     el('tbody', null, catRows))));
@@ -522,14 +522,14 @@ function detailPage(row) {
      el('div', { class: 'rangebar', 'aria-hidden': 'true' }, el('i', { style: 'left:' + rangeLeft + '%;width:' + rangeWidth + '%' }), el('b', { style: 'left:' + pointLeft + '%' })),
      el('div', { class: 'water' },
       factorRow('TVL', fmtUsd(row.tvl_usd), 1, ''),
-      factorRow('Peer multiple', fmtMult(m.peer_multiple), m.peer_multiple, ''),
+      factorRow('Curve multiple', fmtMult(m.peer_multiple), m.peer_multiple, ''),
       factorRow('Growth ' + fmtPct(row.change_7d), fmtMult(m.growth_multiplier), m.growth_multiplier, m.growth_multiplier >= 1 ? 'up' : 'down'),
       factorRow('Maturity ' + fmtAge(row.age_days), fmtMult(m.maturity_multiplier), m.maturity_multiplier, ''),
       factorRow('Chains x' + row.chains.length + (DATA.validation.kept_value_terms.indexOf('chain') >= 0 ? '' : ' (dropped: failed split-half)'), fmtMult(m.chain_multiplier), m.chain_multiplier, m.chain_multiplier > 1 ? 'up' : ''),
       factorRow('Size', fmtMult(m.size_multiplier), m.size_multiplier, m.size_multiplier >= 1 ? 'up' : 'down')),
      el('p', { class: 'check-line', text: 'Recomputed here: ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ' = board.json. Basis: ' + m.multiple_basis + '.' : ' differs from board.json.') }),
      el('div', { class: 'why', style: 'margin-top:10px', text: whyRanked(row) })),
-    el('div', { class: 'card' }, el('h3', { text: 'Live peers behind the multiple' }),
+    el('div', { class: 'card' }, el('h3', { text: 'Live peers behind the curve' }),
      el('table', { class: 'mini' },
       el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Peer' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Mcap' }), el('th', { scope: 'col', text: 'x' }))),
       el('tbody', null, peerRows)),

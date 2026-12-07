@@ -1,4 +1,4 @@
-// Token Radar model (radar-6): one sealed snapshot in, one ranked board out.
+// Token Radar model (radar-7): one sealed snapshot in, one ranked board out.
 //
 // The board is every protocol that records no token and is not a wrapped, staked or bridged
 // product of a token that already trades, a versioned pool of another protocol, or an exchange
@@ -8,12 +8,12 @@
 // an excluded audit, never silently dropped.
 //
 // Implied value is a comparables translation, not a forecast. Live-token protocols at scale
-// ($25M+ TVL with a recorded market cap) say what the market pays per TVL dollar in each
-// category and sector; that peer multiple, shrunk toward the market-wide median when a
-// category has few peers, is applied to a pre-token protocol's own record:
+// ($25M+ TVL with a recorded market cap) say what the market pays per TVL dollar, and that
+// price falls as TVL grows: the peer multiple is a size curve fitted to those peers, with a
+// per-sector offset for sectors that price above or below the curve:
 //
-//   implied = round( tvl_usd x peerMultiple x growthMult x maturityMult x chainMult x sizeMult )
-//   peerMultiple  category median of winsorised mcap/tvl among scale peers, shrunk (see below)
+//   implied = round( tvl_usd x curveMultiple x growthMult x maturityMult x chainMult x sizeMult )
+//   curveMultiple 10^(a + b x log10(tvl_usd) + sectorOffset), OLS on winsorised peer multiples
 //   growthMult    1 + 0.35 x tanh(clamp(change_7d, -80, 120) / 45); unreported growth is neutral
 //   maturityMult  0.72 + 0.28 x ln(1 + min(age_days, 1460)) / ln(1461); unknown age counts 270d
 //   chainMult     1 + 0.015 x min(chains - 1, 12)
@@ -53,6 +53,7 @@ export interface ModelConstants {
   winsor_low: number;
   winsor_high: number;
   shrink_k: number;
+  offset_shrink_k: number;
   multiple_floor: number;
   multiple_cap: number;
   growth_weight: number;
@@ -76,6 +77,7 @@ export const MODEL: ModelConstants = {
   winsor_low: 0.01,
   winsor_high: 2,
   shrink_k: 6,
+  offset_shrink_k: 4,
   multiple_floor: 0.03,
   multiple_cap: 1.1,
   growth_weight: 0.35,
@@ -95,7 +97,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, named in the dashboard and in board.json. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** Farm-verdict constants: the reward model the verdicts are costed against, stated on Method. */
 export const VERDICT = {
@@ -190,7 +192,16 @@ export interface SectorStat {
   median_multiple: number;
   p25_multiple: number;
   p75_multiple: number;
+  offset: number;
   multiple: number;
+}
+
+/** The fitted size curve: log10(multiple) = a + b x log10(TVL), with residual quartiles. */
+export interface CurveStat {
+  a: number;
+  b: number;
+  resid_p25: number;
+  resid_p75: number;
 }
 
 /** One category's peer evidence and the multiple the board applies to it. */
@@ -291,6 +302,7 @@ export interface RadarData {
   model: ModelConstants;
   model_version: string;
   global_multiple: number;
+  curve: CurveStat;
   protocols_total: number;
   board_size: number;
   watchlist_size: number;
@@ -436,24 +448,90 @@ function isScalePeer(p: SnapshotProtocol, model: ModelConstants): boolean {
   return p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= model.peer_min_tvl_usd && p.category !== 'CEX';
 }
 
-/** The peer evidence behind every multiple: global anchor, sector and category medians. */
+/** The peer evidence behind every multiple: the fitted size curve and its sector offsets. */
 export interface PeerEvidence {
   global_multiple: number;
+  curve: CurveStat;
+  sectorOffsets: Map<string, number>;
+  categoryPeers: Map<string, number>;
   peers: PeerRow[];
   sectors: SectorStat[];
   categories: CategoryStat[];
-  multipleByCategory: Map<string, { multiple: number; basis: string; peers_n: number; p25: number; p75: number }>;
+}
+
+/** Ordinary least squares of ys on xs; a degenerate slice prices flat at the median instead. */
+function ols(xs: number[], ys: number[]): { a: number; b: number } {
+  const n = xs.length;
+  if (n < 3) return { a: n === 0 ? 0 : ys[0]!, b: 0 };
+  const mx = xs.reduce((s, v) => s + v, 0) / n;
+  const my = ys.reduce((s, v) => s + v, 0) / n;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i++) {
+    num += (xs[i]! - mx) * (ys[i]! - my);
+    den += (xs[i]! - mx) ** 2;
+  }
+  if (den === 0) return { a: my, b: 0 };
+  const b = num / den;
+  return { a: my - b * mx, b };
+}
+
+/** A fitted size curve over one peer slice: slope, sector offsets, residual quartiles. */
+export interface CurveFit {
+  a: number;
+  b: number;
+  offsets: Map<string, number>;
+  resid_p25: number;
+  resid_p75: number;
+  global: number;
 }
 
 /**
- * Build the peer evidence. Category multiples shrink toward the global median with weight
- * shrink_k; a category with fewer than four scale peers blends toward its sector instead, so
- * one $12M oracle cannot price thirty-four risk curators.
+ * Fit the size curve to a peer slice: log10 of the winsorised multiple on log10 of TVL, then
+ * each sector's median residual shrunk by offset_shrink_k so a two-peer sector cannot bend
+ * the price of every protocol in it.
+ */
+export function fitCurve(peers: { tvl_usd: number; multiple: number; sector: string }[], model: ModelConstants = MODEL): CurveFit {
+  const wins = peers.map((p) => winsorise(p.multiple, model));
+  const global = peers.length > 0 ? median(wins) : 0.1;
+  const xs = peers.map((p) => Math.log10(Math.max(1, p.tvl_usd)));
+  const ys = wins.map((m) => Math.log10(m));
+  const { a, b } = ols(xs, ys);
+  const residuals = peers.map((p, i) => ys[i]! - (a + b * xs[i]!));
+  const bySector = new Map<string, number[]>();
+  peers.forEach((p, i) => {
+    if (!bySector.has(p.sector)) bySector.set(p.sector, []);
+    bySector.get(p.sector)!.push(residuals[i]!);
+  });
+  const offsets = new Map<string, number>();
+  for (const [sector, values] of bySector) {
+    offsets.set(sector, round4((values.length * median(values)) / (values.length + model.offset_shrink_k)));
+  }
+  return {
+    a: round4(a),
+    b: round4(b),
+    offsets,
+    resid_p25: residuals.length > 0 ? round4(quantile(residuals, 0.25)) : 0,
+    resid_p75: residuals.length > 0 ? round4(quantile(residuals, 0.75)) : 0,
+    global: round4(global),
+  };
+}
+
+/** The curve multiple of one protocol: its own TVL on the curve, shifted by its sector offset. */
+export function curveMultiple(fit: CurveFit, tvl: number, sector: string, model: ModelConstants = MODEL): number {
+  const raw = Math.pow(10, fit.a + fit.b * Math.log10(Math.max(1, tvl)) + (fit.offsets.get(sector) ?? 0));
+  return round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, raw)));
+}
+
+/**
+ * Build the peer evidence: the size curve over every scale peer, sector offsets, and each
+ * category's own peer count and median kept as evidence beside the curve price.
  */
 export function peerEvidence(snapshot: Snapshot, model: ModelConstants = MODEL): PeerEvidence {
   const peerProtocols = snapshot.protocols.filter((p) => isScalePeer(p, model));
   const winsorised = peerProtocols.map((p) => winsorise(p.mcap_usd! / p.tvl_usd, model));
   const globalMultiple = median(winsorised);
+  const fit = fitCurve(peerProtocols.map((p, i) => ({ tvl_usd: p.tvl_usd, multiple: winsorised[i]!, sector: sectorOf(p.category) })), model);
 
   const bySector = new Map<string, number[]>();
   const byCategory = new Map<string, number[]>();
@@ -467,66 +545,38 @@ export function peerEvidence(snapshot: Snapshot, model: ModelConstants = MODEL):
     byCategory.get(cat)!.push(m);
   });
 
-  const sectorMultiple = new Map<string, number>();
   const sectors: SectorStat[] = [...bySector.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map(([name, values]) => {
-      const med = median(values);
-      const multiple = round4((values.length * med + model.shrink_k * globalMultiple) / (values.length + model.shrink_k));
-      sectorMultiple.set(name, multiple);
-      return {
-        name,
-        peers_n: values.length,
-        median_multiple: round4(med),
-        p25_multiple: round4(quantile(values, 0.25)),
-        p75_multiple: round4(quantile(values, 0.75)),
-        multiple,
-      };
-    });
+    .map(([name, values]) => ({
+      name,
+      peers_n: values.length,
+      median_multiple: round4(median(values)),
+      p25_multiple: round4(quantile(values, 0.25)),
+      p75_multiple: round4(quantile(values, 0.75)),
+      offset: fit.offsets.get(name) ?? 0,
+      multiple: curveMultiple(fit, model.size_anchor_usd, name, model),
+    }));
 
   const boardCounts = new Map<string, number>();
   for (const p of snapshot.protocols) {
     if (isBoardProtocol(p)) boardCounts.set(p.category ?? 'Other', (boardCounts.get(p.category ?? 'Other') ?? 0) + 1);
   }
 
-  const multipleByCategory = new Map<string, { multiple: number; basis: string; peers_n: number; p25: number; p75: number }>();
+  const categoryPeers = new Map<string, number>();
   const categories: CategoryStat[] = [...boardCounts.entries()]
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
     .map(([name, board_n]) => {
       const sector = sectorOf(name === 'Other' ? null : name);
       const values = byCategory.get(name) ?? [];
-      const sectorValues = bySector.get(sector) ?? winsorised;
-      const sectorMult = sectorMultiple.get(sector) ?? round4(globalMultiple);
-      let multiple: number;
-      let basis: string;
-      if (values.length >= 4) {
-        multiple = (values.length * median(values) + model.shrink_k * globalMultiple) / (values.length + model.shrink_k);
-        basis = `category peers (n=${values.length}), shrunk to the market median`;
-      } else if (values.length >= 1) {
-        multiple = (values.length * median(values) + model.shrink_k * sectorMult) / (values.length + model.shrink_k);
-        basis = `category peers (n=${values.length}) blended to ${sector}`;
-      } else {
-        multiple = sectorMult;
-        basis = `${sector} sector peers (no scale peer in this category)`;
-      }
-      multiple = round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, multiple)));
-      // The range always uses sector quartiles: a four-peer category quartile is one protocol.
-      const rangeValues = sectorValues;
-      multipleByCategory.set(name, {
-        multiple,
-        basis,
-        peers_n: values.length,
-        p25: quantile(rangeValues, 0.25),
-        p75: quantile(rangeValues, 0.75),
-      });
+      categoryPeers.set(name, values.length);
       return {
         name,
         sector,
         board_n,
         peers_n: values.length,
         median_multiple: values.length > 0 ? round4(median(values)) : null,
-        multiple,
-        basis,
+        multiple: curveMultiple(fit, model.size_anchor_usd, sector, model),
+        basis: `size curve + ${sector} offset (sector peers n=${(bySector.get(sector) ?? []).length})`,
       };
     });
 
@@ -544,7 +594,15 @@ export function peerEvidence(snapshot: Snapshot, model: ModelConstants = MODEL):
     }))
     .sort((a, b) => b.mcap_usd - a.mcap_usd || (a.slug < b.slug ? -1 : 1));
 
-  return { global_multiple: round4(globalMultiple), peers, sectors, categories, multipleByCategory };
+  return {
+    global_multiple: round4(globalMultiple),
+    curve: { a: fit.a, b: fit.b, resid_p25: fit.resid_p25, resid_p75: fit.resid_p75 },
+    sectorOffsets: fit.offsets,
+    categoryPeers,
+    peers,
+    sectors,
+    categories,
+  };
 }
 
 /** The value terms the held-out discipline can keep or drop, by name. */
@@ -560,9 +618,9 @@ export function hashNoise(slug: string): number {
   return ((h % 1000) / 1000) * 2 - 1;
 }
 
-/** A placebo multiplier from hash noise alone: the discipline must refuse to keep it. */
+/** A placebo multiplier from hash noise alone, swung as wide as the strongest real term. */
 export function placeboMult(p: SnapshotProtocol): number {
-  return round4(1 + 0.05 * hashNoise(p.slug));
+  return round4(1 + 0.35 * hashNoise(p.slug));
 }
 
 /**
@@ -879,17 +937,9 @@ export function spearman(xs: number[], ys: number[]): number {
   return dx === 0 || dy === 0 ? 0 : Math.round((num / Math.sqrt(dx * dy)) * 1000) / 1000;
 }
 
-/** Sector multiples fitted on a train slice of peers, shrunk exactly as the shipped model shrinks. */
-function fitSectors(train: PeerRow[]): { global: number; bySector: Map<string, number> } {
-  const wins = (p: PeerRow): number => Math.min(2, Math.max(0.01, p.multiple));
-  const global = median(train.map(wins));
-  const bySector = new Map<string, number>();
-  for (const sector of new Set(train.map((p) => p.sector))) {
-    const inSector = train.filter((p) => p.sector === sector).map(wins);
-    const m = (inSector.length * median(inSector) + 6 * global) / (inSector.length + 6);
-    bySector.set(sector, Math.min(1.1, Math.max(0.03, round4(m))));
-  }
-  return { global, bySector };
+/** The size curve fitted on a train slice of peers, exactly as the shipped model fits it. */
+function fitTrainCurve(train: PeerRow[], model: ModelConstants): CurveFit {
+  return fitCurve(train.map((p) => ({ tvl_usd: p.tvl_usd, multiple: p.multiple, sector: p.sector })), model);
 }
 
 /** Median absolute log10 error of predictions against actuals: the tests' one error ruler. */
@@ -931,8 +981,8 @@ export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, mod
   const testScores: Record<'split' | 'walk', HeldOutTest> = {} as Record<'split' | 'walk', HeldOutTest>;
   const termErrors = new Map<string, { splitWith: number; splitWithout: number; walkWith: number; walkWithout: number }>();
   for (const split of splits) {
-    const fit = fitSectors(split.train);
-    const multOf = (p: PeerRow): number => fit.bySector.get(p.sector) ?? fit.global;
+    const fit = fitTrainCurve(split.train, model);
+    const multOf = (p: PeerRow): number => curveMultiple(fit, p.tvl_usd, p.sector, model);
     const actual = split.test.map((p) => p.mcap_usd);
     const full = split.test.map((p) => predictWith(p, multOf(p), allTerms, false));
     testScores[split.name] = {
@@ -969,7 +1019,8 @@ export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, mod
   };
   const valueTerms = VALUE_TERMS.map(verdictOf);
   const valuePlacebo = verdictOf('placebo');
-  const looPred = peers.map((p) => predictWith(p, evidence.sectors.find((s) => s.name === p.sector)?.multiple ?? evidence.global_multiple, allTerms, false));
+  const shippedFit: CurveFit = { a: evidence.curve.a, b: evidence.curve.b, offsets: evidence.sectorOffsets, resid_p25: evidence.curve.resid_p25, resid_p75: evidence.curve.resid_p75, global: evidence.global_multiple };
+  const looPred = peers.map((p) => predictWith(p, curveMultiple(shippedFit, p.tvl_usd, p.sector, model), allTerms, false));
   // Odds: the same two splits over scale protocols, scored by Brier error on launched-or-not.
   const scale = snapshot.protocols.filter((p) => p.tvl_usd >= ODDS.scale_floor_usd && p.category !== 'CEX');
   const scaleDated = scale.filter((p) => p.listed_at !== null)
@@ -1033,7 +1084,7 @@ export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, mod
     };
   };
   const oddsTerms = ODDS_TERMS.map(oddsVerdictOf);
-  // Third test, reported not gating: leave-one-category-out. Fit sector multiples on every
+  // Third test, reported not gating: leave-one-category-out. Fit the size curve on every
   // category but one, predict the held-out category, pool all held-out predictions.
   const locoCats = [...new Set(peers.map((p) => p.category))].sort();
   const locoPred: number[] = [];
@@ -1042,9 +1093,9 @@ export function validationReport(snapshot: Snapshot, evidence: PeerEvidence, mod
     const train = peers.filter((p) => p.category !== cat);
     const held = peers.filter((p) => p.category === cat);
     if (held.length === 0) continue;
-    const fit = fitSectors(train);
+    const fit = fitTrainCurve(train, model);
     for (const p of held) {
-      locoPred.push(predictWith(p, fit.bySector.get(p.sector) ?? fit.global, allTerms, false));
+      locoPred.push(predictWith(p, curveMultiple(fit, p.tvl_usd, p.sector, model), allTerms, false));
       locoActual.push(p.mcap_usd);
     }
   }
@@ -1095,14 +1146,23 @@ export function buildBoard(snapshot: Snapshot, evidence: PeerEvidence, model: Mo
   const keptValue = validation === undefined ? undefined : new Set(validation.kept_value_terms);
   const keptOdds = validation === undefined ? undefined : new Set(validation.kept_odds_terms);
   const watchlist = new Set(snapshot.watchlist);
+  const shippedFit: CurveFit = { a: evidence.curve.a, b: evidence.curve.b, offsets: evidence.sectorOffsets, resid_p25: evidence.curve.resid_p25, resid_p75: evidence.curve.resid_p75, global: evidence.global_multiple };
+  const lowBand = Math.pow(10, evidence.curve.resid_p25);
+  const highBand = Math.pow(10, evidence.curve.resid_p75);
   const scored = snapshot.protocols
     .filter((p) => isBoardProtocol(p))
     .map((p) => {
-      const cat = evidence.multipleByCategory.get(p.category ?? 'Other')!;
+      const sector = sectorOf(p.category);
+      const multiple = curveMultiple(shippedFit, p.tvl_usd, sector, model);
+      const cat = {
+        multiple,
+        basis: `size curve + ${sector} offset x${Math.pow(10, evidence.sectorOffsets.get(sector) ?? 0).toFixed(2)}`,
+        peers_n: evidence.categoryPeers.get(p.category ?? 'Other') ?? 0,
+      };
       const factors = recordMultipliers(p, snapshot.as_of, model, keptValue);
-      const implied = impliedValue(p.tvl_usd, cat.multiple, factors.growth, factors.maturity, factors.chain, factors.size);
-      const low = impliedValue(p.tvl_usd, round4(cat.p25), factors.growth, factors.maturity, factors.chain, factors.size);
-      const high = impliedValue(p.tvl_usd, round4(cat.p75), factors.growth, factors.maturity, factors.chain, factors.size);
+      const implied = impliedValue(p.tvl_usd, multiple, factors.growth, factors.maturity, factors.chain, factors.size);
+      const low = impliedValue(p.tvl_usd, round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, multiple * lowBand))), factors.growth, factors.maturity, factors.chain, factors.size);
+      const high = impliedValue(p.tvl_usd, round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, multiple * highBand))), factors.growth, factors.maturity, factors.chain, factors.size);
       return { p, cat, factors, implied, low: Math.min(low, implied), high: Math.max(high, implied) };
     });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -1206,6 +1266,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model,
     model_version: MODEL_VERSION,
     global_multiple: evidence.global_multiple,
+    curve: evidence.curve,
     protocols_total: snapshot.protocols.length,
     board_size: board.length,
     watchlist_size: snapshot.watchlist.length,
